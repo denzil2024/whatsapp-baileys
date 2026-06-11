@@ -69,8 +69,6 @@ async function connectToWhatsApp() {
         msg.key.senderPn || msg.key.participantPn || msg.key.remoteJid;
       const phone = String(phoneSource).replace(/[^0-9]/g, '');
 
-      // Logged so we can confirm which field actually holds the number.
-      console.log('🔑 msg.key:', JSON.stringify(msg.key));
       console.log(`📩 Message from ${phone} (chat ${replyTo}): ${text}`);
 
       try {
@@ -82,20 +80,18 @@ async function connectToWhatsApp() {
 
         const reply = response.data?.reply;
         if (reply) {
-          // Human-like behaviour: mark read, show "typing...", wait 30-75s, then send.
-          const delayMs = Math.floor(30000 + Math.random() * 45000);
-          console.log(`⏳ Waiting ${Math.round(delayMs / 1000)}s before replying to ${phone}`);
+          // Human-like: total wait 30-75s, but only show "typing..." for the
+          // last 5-8s. The rest is a silent pause (as if reading first).
+          const delayMs = Math.floor(30000 + Math.random() * 30000);
+          const typingMs = Math.floor(5000 + Math.random() * 3000);
+          const silentMs = Math.max(0, delayMs - typingMs);
+          console.log(`⏳ Waiting ${Math.round(delayMs / 1000)}s (typing last ${Math.round(typingMs / 1000)}s) before replying to ${phone}`);
 
           await sock.readMessages([msg.key]);
+          await sleep(silentMs);
+
           await sock.sendPresenceUpdate('composing', replyTo);
-
-          const typingTimer = setInterval(() => {
-            sock.sendPresenceUpdate('composing', replyTo).catch(() => {});
-          }, 8000);
-
-          await sleep(delayMs);
-
-          clearInterval(typingTimer);
+          await sleep(typingMs);
           await sock.sendPresenceUpdate('paused', replyTo);
 
           await sock.sendMessage(replyTo, { text: reply });
