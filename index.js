@@ -6,15 +6,19 @@ import makeWASocket, {
 import axios from 'axios';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
+import http from 'http';
 
 const N8N_WEBHOOK_URL = process.env.N8N_WEBHOOK_URL;
+const PORT = process.env.PORT || 3000;
 const logger = pino({ level: 'silent' });
+
+let sock;
 
 async function connectToWhatsApp() {
   const { state, saveCreds } = await useMultiFileAuthState('auth_info');
   const { version } = await fetchLatestBaileysVersion();
 
-  const sock = makeWASocket({
+  sock = makeWASocket({
     version,
     auth: state,
     logger,
@@ -45,7 +49,7 @@ async function connectToWhatsApp() {
     if (type !== 'notify') return;
 
     for (const msg of messages) {
-      if (msg.key.fromMe) continue; // ignore our own messages
+      if (msg.key.fromMe) continue;
 
       const from = msg.key.remoteJid;
       const text =
@@ -58,14 +62,12 @@ async function connectToWhatsApp() {
       console.log(`📩 Message from ${from}: ${text}`);
 
       try {
-        // Send to n8n
         const response = await axios.post(N8N_WEBHOOK_URL, {
           from,
           message: text,
           timestamp: msg.messageTimestamp,
         });
 
-        // Send AI reply back to WhatsApp
         const reply = response.data?.reply;
         if (reply) {
           await sock.sendMessage(from, { text: reply });
@@ -77,5 +79,33 @@ async function connectToWhatsApp() {
     }
   });
 }
+
+// HTTP server to receive send requests from n8n
+const server = http.createServer(async (req, res) => {
+  if (req.method === 'POST' && req.url === '/send') {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', async () => {
+      try {
+        const { to, message } = JSON.parse(body);
+        const jid = to.replace(/\D/g, '') + '@s.whatsapp.net';
+        await sock.sendMessage(jid, { text: message });
+        res.writeHead(200);
+        res.end(JSON.stringify({ success: true }));
+        console.log(`✅ Sent message to ${to}`);
+      } catch (err) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ error: err.message }));
+      }
+    });
+  } else {
+    res.writeHead(200);
+    res.end('Baileys WhatsApp Service Running');
+  }
+});
+
+server.listen(PORT, () => {
+  console.log(`🚀 Server running on port ${PORT}`);
+});
 
 connectToWhatsApp();
