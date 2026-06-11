@@ -55,7 +55,7 @@ async function connectToWhatsApp() {
     for (const msg of messages) {
       if (msg.key.fromMe) continue;
 
-      const from = msg.key.remoteJid;
+      const replyTo = msg.key.remoteJid; // where the reply goes (may be a @lid chat)
       const text =
         msg.message?.conversation ||
         msg.message?.extendedTextMessage?.text ||
@@ -63,36 +63,43 @@ async function connectToWhatsApp() {
 
       if (!text) continue;
 
-      console.log(`📩 Message from ${from}: ${text}`);
+      // WhatsApp's privacy IDs (@lid) hide the phone number. Prefer the real
+      // phone-number fields Baileys exposes; fall back to the chat id.
+      const phoneSource =
+        msg.key.senderPn || msg.key.participantPn || msg.key.remoteJid;
+      const phone = String(phoneSource).replace(/[^0-9]/g, '');
+
+      // Logged so we can confirm which field actually holds the number.
+      console.log('🔑 msg.key:', JSON.stringify(msg.key));
+      console.log(`📩 Message from ${phone} (chat ${replyTo}): ${text}`);
 
       try {
         const response = await axios.post(N8N_WEBHOOK_URL, {
-          from,
+          from: phone,
           message: text,
           timestamp: msg.messageTimestamp,
         });
 
         const reply = response.data?.reply;
         if (reply) {
-          // Human-like behaviour: mark read, show "typing...", wait a random 30-75s, then send.
+          // Human-like behaviour: mark read, show "typing...", wait 30-75s, then send.
           const delayMs = Math.floor(30000 + Math.random() * 45000);
-          console.log(`⏳ Waiting ${Math.round(delayMs / 1000)}s before replying to ${from}`);
+          console.log(`⏳ Waiting ${Math.round(delayMs / 1000)}s before replying to ${phone}`);
 
           await sock.readMessages([msg.key]);
-          await sock.sendPresenceUpdate('composing', from);
+          await sock.sendPresenceUpdate('composing', replyTo);
 
-          // Keep the typing indicator alive (it expires after ~10s) until we send.
           const typingTimer = setInterval(() => {
-            sock.sendPresenceUpdate('composing', from).catch(() => {});
+            sock.sendPresenceUpdate('composing', replyTo).catch(() => {});
           }, 8000);
 
           await sleep(delayMs);
 
           clearInterval(typingTimer);
-          await sock.sendPresenceUpdate('paused', from);
+          await sock.sendPresenceUpdate('paused', replyTo);
 
-          await sock.sendMessage(from, { text: reply });
-          console.log(`✅ Replied to ${from}: ${reply}`);
+          await sock.sendMessage(replyTo, { text: reply });
+          console.log(`✅ Replied to ${phone}`);
         }
       } catch (err) {
         console.error('Error forwarding to n8n:', err.message);
