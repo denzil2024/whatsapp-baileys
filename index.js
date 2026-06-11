@@ -9,11 +9,13 @@ import QRCode from 'qrcode';
 import http from 'http';
 
 const N8N_WEBHOOK_URL = process.env.N8N_WEBHOOK_URL;
+const BACKFILL_WEBHOOK_URL = process.env.BACKFILL_WEBHOOK_URL; // set only when backfilling
 const PORT = process.env.PORT || 3000;
 const logger = pino({ level: 'silent' });
 
 let sock;
 let latestQR = null;
+const backfilled = new Set();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -26,6 +28,7 @@ async function connectToWhatsApp() {
     auth: state,
     logger,
     printQRInTerminal: false,
+    syncFullHistory: true,
   });
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
@@ -49,6 +52,31 @@ async function connectToWhatsApp() {
 
   sock.ev.on('creds.update', saveCreds);
 
+  // ONE-TIME BACKFILL: only runs when BACKFILL_WEBHOOK_URL is set.
+  // Reads synced chat history and pushes each number that messaged us to the
+  // backfill webhook (which logs them to the sheet without replying).
+  if (BACKFILL_WEBHOOK_URL) {
+    sock.ev.on('messaging-history.set', async ({ messages }) => {
+      if (!messages?.length) return;
+      for (const msg of messages) {
+        if (msg.key.fromMe) continue;
+        const jid = msg.key.remoteJid || '';
+        // only individual chats (skip groups @g.us and status@broadcast)
+        if (!jid.endsWith('@s.whatsapp.net') && !jid.endsWith('@lid')) continue;
+        const phoneSource = msg.key.senderPn || jid;
+        const phone = String(phoneSource).replace(/[^0-9]/g, '');
+        if (!phone || backfilled.has(phone)) continue;
+        backfilled.add(phone);
+        try {
+          await axios.post(BACKFILL_WEBHOOK_URL, { from: phone });
+          console.log(`📥 Backfilled ${phone} (total ${backfilled.size})`);
+        } catch (err) {
+          console.error('Backfill error:', err.message);
+        }
+      }
+    });
+  }
+
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
 
@@ -63,8 +91,6 @@ async function connectToWhatsApp() {
 
       if (!text) continue;
 
-      // WhatsApp's privacy IDs (@lid) hide the phone number. Prefer the real
-      // phone-number fields Baileys exposes; fall back to the chat id.
       const phoneSource =
         msg.key.senderPn || msg.key.participantPn || msg.key.remoteJid;
       const phone = String(phoneSource).replace(/[^0-9]/g, '');
@@ -80,8 +106,7 @@ async function connectToWhatsApp() {
 
         const reply = response.data?.reply;
         if (reply) {
-          // Human-like: total wait 30-75s, but only show "typing..." for the
-          // last 5-8s. The rest is a silent pause (as if reading first).
+          // Human-like: total wait 30-60s, show "typing..." only the last 5-8s.
           const delayMs = Math.floor(30000 + Math.random() * 30000);
           const typingMs = Math.floor(5000 + Math.random() * 3000);
           const silentMs = Math.max(0, delayMs - typingMs);
