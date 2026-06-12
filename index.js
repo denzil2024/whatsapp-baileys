@@ -10,6 +10,11 @@ import http from 'http';
 
 const N8N_WEBHOOK_URL = process.env.N8N_WEBHOOK_URL;
 const BACKFILL_WEBHOOK_URL = process.env.BACKFILL_WEBHOOK_URL; // set only when backfilling
+// Team numbers (254 format, comma separated) the bot must NEVER reply to or log.
+const TEAM_NUMBERS = (process.env.SALESLADY_NUMBERS || '')
+  .split(',')
+  .map((s) => s.replace(/\D/g, ''))
+  .filter(Boolean);
 const PORT = process.env.PORT || 3000;
 const logger = pino({ level: 'silent' });
 
@@ -104,6 +109,12 @@ async function connectToWhatsApp() {
       const phoneSource =
         msg.key.senderPn || msg.key.participantPn || msg.key.remoteJid;
       const phone = String(phoneSource).replace(/[^0-9]/g, '');
+
+      // Never engage our own team. Their replies to lead notifications must be ignored.
+      if (TEAM_NUMBERS.includes(phone)) {
+        console.log(`👮 Ignoring message from team member ${phone}`);
+        continue;
+      }
 
       console.log(`📩 Message from ${phone} (chat ${replyTo}): ${text}`);
 
