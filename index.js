@@ -16,6 +16,7 @@ const logger = pino({ level: 'silent' });
 let sock;
 let latestQR = null;
 const backfilled = new Set();
+const processedMessages = new Set(); // remembers handled message IDs to avoid double replies
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -53,15 +54,12 @@ async function connectToWhatsApp() {
   sock.ev.on('creds.update', saveCreds);
 
   // ONE-TIME BACKFILL: only runs when BACKFILL_WEBHOOK_URL is set.
-  // Reads synced chat history and pushes each number that messaged us to the
-  // backfill webhook (which logs them to the sheet without replying).
   if (BACKFILL_WEBHOOK_URL) {
     sock.ev.on('messaging-history.set', async ({ messages }) => {
       if (!messages?.length) return;
       for (const msg of messages) {
         if (msg.key.fromMe) continue;
         const jid = msg.key.remoteJid || '';
-        // only individual chats (skip groups @g.us and status@broadcast)
         if (!jid.endsWith('@s.whatsapp.net') && !jid.endsWith('@lid')) continue;
         const phoneSource = msg.key.senderPn || jid;
         const phone = String(phoneSource).replace(/[^0-9]/g, '');
@@ -82,6 +80,18 @@ async function connectToWhatsApp() {
 
     for (const msg of messages) {
       if (msg.key.fromMe) continue;
+
+      // Skip any message we have already handled (prevents double replies).
+      const msgId = msg.key.id;
+      if (msgId) {
+        if (processedMessages.has(msgId)) continue;
+        processedMessages.add(msgId);
+        if (processedMessages.size > 1000) {
+          const recent = Array.from(processedMessages).slice(-500);
+          processedMessages.clear();
+          recent.forEach((id) => processedMessages.add(id));
+        }
+      }
 
       const replyTo = msg.key.remoteJid; // where the reply goes (may be a @lid chat)
       const text =
@@ -121,6 +131,8 @@ async function connectToWhatsApp() {
 
           await sock.sendMessage(replyTo, { text: reply });
           console.log(`✅ Replied to ${phone}`);
+        } else {
+          console.log(`🤐 No reply sent to ${phone} (empty reply)`);
         }
       } catch (err) {
         console.error('Error forwarding to n8n:', err.message);
