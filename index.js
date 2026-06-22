@@ -23,7 +23,45 @@ let latestQR = null;
 const backfilled = new Set();
 const processedMessages = new Set(); // remembers handled message IDs to avoid double replies
 
+// Debounce: buffer a person's rapid-fire messages, then send to n8n as ONE.
+const pending = new Map(); // phone -> { texts, replyTo, msgKey, ts, timer }
+const DEBOUNCE_MS = 7000;  // wait 7s for more messages before replying once
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Send the combined message to n8n and deliver the reply (human-like delay).
+async function flushToN8n(phone, replyTo, message, msgKey, ts) {
+  try {
+    const response = await axios.post(N8N_WEBHOOK_URL, {
+      from: phone,
+      message,
+      timestamp: ts,
+    });
+
+    const reply = response.data?.reply;
+    if (reply) {
+      // Human-like: total wait 30-60s, show "typing..." only the last 5-8s.
+      const delayMs = Math.floor(30000 + Math.random() * 30000);
+      const typingMs = Math.floor(5000 + Math.random() * 3000);
+      const silentMs = Math.max(0, delayMs - typingMs);
+      console.log(`⏳ Waiting ${Math.round(delayMs / 1000)}s (typing last ${Math.round(typingMs / 1000)}s) before replying to ${phone}`);
+
+      if (msgKey) await sock.readMessages([msgKey]);
+      await sleep(silentMs);
+
+      await sock.sendPresenceUpdate('composing', replyTo);
+      await sleep(typingMs);
+      await sock.sendPresenceUpdate('paused', replyTo);
+
+      await sock.sendMessage(replyTo, { text: reply });
+      console.log(`✅ Replied to ${phone}`);
+    } else {
+      console.log(`🤐 No reply sent to ${phone} (empty reply)`);
+    }
+  } catch (err) {
+    console.error('Error forwarding to n8n:', err.message);
+  }
+}
 
 async function connectToWhatsApp() {
   const { state, saveCreds } = await useMultiFileAuthState('auth_info');
@@ -86,6 +124,14 @@ async function connectToWhatsApp() {
     for (const msg of messages) {
       if (msg.key.fromMe) continue;
 
+      const replyTo = msg.key.remoteJid; // where the reply goes (may be a @lid chat)
+
+      // Ignore group chats and status broadcasts. Only handle 1-on-1 chats.
+      if (!replyTo || replyTo.endsWith('@g.us') || replyTo.includes('broadcast')) {
+        console.log(`👥 Ignoring group/broadcast: ${replyTo}`);
+        continue;
+      }
+
       // Skip any message we have already handled (prevents double replies).
       const msgId = msg.key.id;
       if (msgId) {
@@ -98,7 +144,6 @@ async function connectToWhatsApp() {
         }
       }
 
-      const replyTo = msg.key.remoteJid; // where the reply goes (may be a @lid chat)
       const text =
         msg.message?.conversation ||
         msg.message?.extendedTextMessage?.text ||
@@ -110,6 +155,12 @@ async function connectToWhatsApp() {
         msg.key.senderPn || msg.key.participantPn || msg.key.remoteJid;
       const phone = String(phoneSource).replace(/[^0-9]/g, '');
 
+      // Only reply to Kenyan numbers. Ignore any foreign number.
+      if (!phone.startsWith('254')) {
+        console.log(`🌍 Ignoring foreign number ${phone}`);
+        continue;
+      }
+
       // Never engage our own team. Their replies to lead notifications must be ignored.
       if (TEAM_NUMBERS.includes(phone)) {
         console.log(`👮 Ignoring message from team member ${phone}`);
@@ -118,36 +169,18 @@ async function connectToWhatsApp() {
 
       console.log(`📩 Message from ${phone} (chat ${replyTo}): ${text}`);
 
-      try {
-        const response = await axios.post(N8N_WEBHOOK_URL, {
-          from: phone,
-          message: text,
-          timestamp: msg.messageTimestamp,
-        });
-
-        const reply = response.data?.reply;
-        if (reply) {
-          // Human-like: total wait 30-60s, show "typing..." only the last 5-8s.
-          const delayMs = Math.floor(30000 + Math.random() * 30000);
-          const typingMs = Math.floor(5000 + Math.random() * 3000);
-          const silentMs = Math.max(0, delayMs - typingMs);
-          console.log(`⏳ Waiting ${Math.round(delayMs / 1000)}s (typing last ${Math.round(typingMs / 1000)}s) before replying to ${phone}`);
-
-          await sock.readMessages([msg.key]);
-          await sleep(silentMs);
-
-          await sock.sendPresenceUpdate('composing', replyTo);
-          await sleep(typingMs);
-          await sock.sendPresenceUpdate('paused', replyTo);
-
-          await sock.sendMessage(replyTo, { text: reply });
-          console.log(`✅ Replied to ${phone}`);
-        } else {
-          console.log(`🤐 No reply sent to ${phone} (empty reply)`);
-        }
-      } catch (err) {
-        console.error('Error forwarding to n8n:', err.message);
-      }
+      // Buffer rapid-fire messages: wait DEBOUNCE_MS for more, then send as ONE.
+      const buf = pending.get(phone) || { texts: [], replyTo, msgKey: msg.key, ts: msg.messageTimestamp, timer: null };
+      buf.texts.push(text);
+      buf.replyTo = replyTo;
+      buf.msgKey = msg.key;
+      buf.ts = msg.messageTimestamp;
+      if (buf.timer) clearTimeout(buf.timer);
+      buf.timer = setTimeout(() => {
+        pending.delete(phone);
+        flushToN8n(phone, buf.replyTo, buf.texts.join('\n'), buf.msgKey, buf.ts);
+      }, DEBOUNCE_MS);
+      pending.set(phone, buf);
     }
   });
 }
